@@ -1,0 +1,936 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aftergrid Relay — a signal-runner maze</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #070b18; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: pointer; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Aftergrid Relay maze game. Use WASD or arrow keys to move, or click a cell to walk there. Collect keys, open gates, reach the glowing exit beacon."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* ============================================================
+   AFTERGRID RELAY
+   The city grid died at midnight. You are Pip, the last relay
+   courier: run the dark service maze, grab charge keys, open
+   the sealed gates and relight the exit beacon before par.
+   One file, canvas 2D, no network, deterministic by ?seed=.
+   Screenshot states: ?seed=7&state=play | near-exit | win | level3
+   ============================================================ */
+
+// ---------- deterministic random ----------
+function hashSeed(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function nextRandom() {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---------- sectors ----------
+const SECTORS = [
+  { name: 'SECTOR 1 · EMBER YARDS', cols: 17, rows: 13, gates: 2, shards: 6, sentries: 1, par: 75 },
+  { name: 'SECTOR 2 · FLOODED EXCHANGE', cols: 21, rows: 15, gates: 2, shards: 8, sentries: 2, par: 110 },
+  { name: 'SECTOR 3 · THE LONG DARK', cols: 25, rows: 17, gates: 3, shards: 10, sentries: 3, par: 150 },
+];
+const DIRS = [
+  { dx: 0, dy: -1, wall: 0, opposite: 2 },
+  { dx: 1, dy: 0, wall: 1, opposite: 3 },
+  { dx: 0, dy: 1, wall: 2, opposite: 0 },
+  { dx: -1, dy: 0, wall: 3, opposite: 1 },
+];
+const cellKey = (x, y) => x + ',' + y;
+
+// ---------- maze generation (recursive backtracker + braiding) ----------
+function generateMaze(cols, rows, rng) {
+  const cells = [];
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++)
+    cells.push({ x, y, walls: [true, true, true, true], visited: false });
+  const at = (x, y) => (x < 0 || y < 0 || x >= cols || y >= rows) ? null : cells[y * cols + x];
+  const stack = [at(0, rows - 1)];
+  stack[0].visited = true;
+  while (stack.length) {
+    const cur = stack[stack.length - 1];
+    const options = DIRS.filter(d => { const n = at(cur.x + d.dx, cur.y + d.dy); return n && !n.visited; });
+    if (!options.length) { stack.pop(); continue; }
+    const d = options[Math.floor(rng() * options.length)];
+    const nxt = at(cur.x + d.dx, cur.y + d.dy);
+    cur.walls[d.wall] = false; nxt.walls[d.opposite] = false; nxt.visited = true;
+    stack.push(nxt);
+  }
+  // Braid: knock out some extra walls so there are loops to outrun sentries.
+  for (const c of cells) {
+    if (rng() < 0.14) {
+      const d = DIRS[Math.floor(rng() * 4)];
+      const n = at(c.x + d.dx, c.y + d.dy);
+      if (n && c.walls[d.wall]) { c.walls[d.wall] = false; n.walls[d.opposite] = false; }
+    }
+  }
+  return { cols, rows, cells, at };
+}
+
+// Breadth-first path; blockedCells are treated as solid (sealed gates).
+function findPath(maze, from, to, blockedCells) {
+  const prev = new Map([[cellKey(from.x, from.y), null]]);
+  const queue = [from];
+  while (queue.length) {
+    const cur = queue.shift();
+    if (cur.x === to.x && cur.y === to.y) break;
+    const cell = maze.at(cur.x, cur.y);
+    for (const d of DIRS) {
+      if (cell.walls[d.wall]) continue;
+      const nx = cur.x + d.dx, ny = cur.y + d.dy, k = cellKey(nx, ny);
+      if (prev.has(k) || (blockedCells && blockedCells.has(k) && !(nx === to.x && ny === to.y))) continue;
+      prev.set(k, cur); queue.push({ x: nx, y: ny });
+    }
+  }
+  if (!prev.has(cellKey(to.x, to.y))) return null;
+  const path = [];
+  let cur = to;
+  while (cur) { path.push(cur); cur = prev.get(cellKey(cur.x, cur.y)); }
+  return path.reverse();
+}
+function reachableCells(maze, from, blockedCells) {
+  const seen = new Set([cellKey(from.x, from.y)]);
+  const queue = [from];
+  while (queue.length) {
+    const cur = queue.shift();
+    const cell = maze.at(cur.x, cur.y);
+    for (const d of DIRS) {
+      if (cell.walls[d.wall]) continue;
+      const nx = cur.x + d.dx, ny = cur.y + d.dy, k = cellKey(nx, ny);
+      if (seen.has(k) || (blockedCells && blockedCells.has(k))) continue;
+      seen.add(k); queue.push({ x: nx, y: ny });
+    }
+  }
+  return seen;
+}
+const openDegree = (maze, x, y) => maze.at(x, y).walls.filter(w => !w).length;
+
+// ---------- build one sector: gates on the solution, keys before them ----------
+function buildSector(sectorIndex, seedText) {
+  const cfg = SECTORS[sectorIndex];
+  const rng = mulberry32(hashSeed(seedText + ':sector:' + sectorIndex));
+  const maze = generateMaze(cfg.cols, cfg.rows, rng);
+  const start = { x: 0, y: cfg.rows - 1 };
+  const exit = { x: cfg.cols - 1, y: 0 };
+  const solution = findPath(maze, start, exit, null);
+
+  // Gates sit on the solution route so every run must open them.
+  const gates = [];
+  for (let i = 0; i < cfg.gates; i++) {
+    const idx = Math.floor(solution.length * (i + 1) / (cfg.gates + 1));
+    const spot = solution[Math.min(idx, solution.length - 2)];
+    if (!gates.some(g => g.x === spot.x && g.y === spot.y)) gates.push({ x: spot.x, y: spot.y, open: false });
+  }
+  // Each key hides in a dead end reachable before its gate (earlier gates open).
+  const keys = [];
+  const used = new Set([cellKey(start.x, start.y), cellKey(exit.x, exit.y), ...gates.map(g => cellKey(g.x, g.y))]);
+  gates.forEach((gate, i) => {
+    const blocked = new Set(gates.slice(i).map(g => cellKey(g.x, g.y)));
+    const region = reachableCells(maze, start, blocked);
+    const candidates = [...region]
+      .map(k => k.split(',').map(Number))
+      .filter(([x, y]) => !used.has(cellKey(x, y)))
+      .sort((a, b) => {
+        const deadA = openDegree(maze, a[0], a[1]) === 1 ? 0 : 1;
+        const deadB = openDegree(maze, b[0], b[1]) === 1 ? 0 : 1;
+        const distA = Math.abs(a[0] - start.x) + Math.abs(a[1] - start.y);
+        const distB = Math.abs(b[0] - start.x) + Math.abs(b[1] - start.y);
+        return deadA - deadB || Math.abs(distA - cfg.cols * 0.55) - Math.abs(distB - cfg.cols * 0.55);
+      });
+    const pick = candidates[Math.floor(rng() * Math.min(4, candidates.length))] || [start.x + 1, start.y];
+    keys.push({ x: pick[0], y: pick[1], taken: false });
+    used.add(cellKey(pick[0], pick[1]));
+  });
+  // Relay shards reward detours into dead ends.
+  const shards = [];
+  const nearRoute = new Set(solution.map(p => cellKey(p.x, p.y)));
+  const shardSpots = maze.cells
+    .filter(c => !used.has(cellKey(c.x, c.y)) && (openDegree(maze, c.x, c.y) === 1 || nearRoute.has(cellKey(c.x, c.y))))
+    .sort(() => rng() - 0.5);
+  for (const c of shardSpots) {
+    if (shards.length >= cfg.shards) break;
+    shards.push({ x: c.x, y: c.y, taken: false }); used.add(cellKey(c.x, c.y));
+  }
+  // Sentries patrol a corridor loop far from the start.
+  const sentries = [];
+  for (let i = 0; i < cfg.sentries; i++) {
+    const far = maze.cells.filter(c =>
+      Math.abs(c.x - start.x) + Math.abs(c.y - start.y) > cfg.cols * 0.7 && !used.has(cellKey(c.x, c.y)));
+    const a = far[Math.floor(rng() * far.length)] || maze.at(cfg.cols - 2, cfg.rows - 2);
+    const b = far[Math.floor(rng() * far.length)] || a;
+    const route = findPath(maze, { x: a.x, y: a.y }, { x: b.x, y: b.y }, new Set(gates.map(g => cellKey(g.x, g.y)))) || [{ x: a.x, y: a.y }];
+    sentries.push({ route, index: Math.floor(rng() * route.length), dir: 1, x: route[0].x, y: route[0].y, px: route[0].x, py: route[0].y });
+  }
+  return { cfg, maze, start, exit, solution, gates, keys, shards, sentries };
+}
+
+// Full winning route: key 1 -> gate 1 -> key 2 -> gate 2 -> ... -> exit.
+function winningRoute(level) {
+  const route = [];
+  let from = level.start;
+  const blocked = new Set(level.gates.map(g => cellKey(g.x, g.y)));
+  level.keys.forEach((key, i) => {
+    const toKey = findPath(level.maze, from, key, blocked);
+    if (toKey) route.push(...toKey.slice(route.length ? 1 : 0));
+    blocked.delete(cellKey(level.gates[i].x, level.gates[i].y));
+    const toGate = findPath(level.maze, key, level.gates[i], blocked);
+    if (toGate) route.push(...toGate.slice(1));
+    from = level.gates[i];
+  });
+  const toExit = findPath(level.maze, from, level.exit, blocked);
+  if (toExit) route.push(...toExit.slice(1));
+  return route;
+}
+// ---------- game state ----------
+const params = new URLSearchParams(location.search);
+const seedText = params.get('seed') || '7';
+const presetState = params.get('state') || '';
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusLine = document.getElementById('status');
+
+const game = {
+  screen: 'title',           // title | play | paused | win
+  sector: 0,
+  level: null,
+  player: { x: 0, y: 0, px: 0, py: 0, facing: 1 },
+  walkQueue: [],
+  keysHeld: 0,
+  steps: 0,
+  shardsGot: 0,
+  score: 0,
+  elapsed: 0,
+  explored: new Set(),
+  visitedTrail: [],
+  particles: [],
+  message: '',
+  messageUntil: 0,
+  frozen: false,             // screenshot presets freeze the clock until first input
+  muted: false,
+  hits: 0,
+  totalScore: 0,
+  buttons: [],
+  layout: null,
+  lastTick: performance.now(),
+  sentryClock: 0,
+};
+
+function announce(text) { statusLine.textContent = text; }
+function say(text) { game.message = text; game.messageUntil = performance.now() + 2600; announce(text); }
+
+function revealAround(x, y) {
+  // Fog lifts along open passages, up to 4 steps from the courier.
+  const seen = new Map([[cellKey(x, y), 0]]);
+  const queue = [{ x, y }];
+  while (queue.length) {
+    const cur = queue.shift();
+    const dist = seen.get(cellKey(cur.x, cur.y));
+    game.explored.add(cellKey(cur.x, cur.y));
+    if (dist >= 4) continue;
+    const cell = game.level.maze.at(cur.x, cur.y);
+    for (const d of DIRS) {
+      if (cell.walls[d.wall]) continue;
+      const nx = cur.x + d.dx, ny = cur.y + d.dy, k = cellKey(nx, ny);
+      if (seen.has(k)) continue;
+      seen.set(k, dist + 1); queue.push({ x: nx, y: ny });
+    }
+  }
+}
+
+function startSector(index, keepTotal) {
+  game.sector = index;
+  game.level = buildSector(index, seedText);
+  game.player = { x: game.level.start.x, y: game.level.start.y, px: game.level.start.x, py: game.level.start.y, facing: 1 };
+  game.walkQueue = [];
+  game.keysHeld = 0; game.steps = 0; game.shardsGot = 0; game.score = 0;
+  game.elapsed = 0; game.hits = 0; game.sentryClock = 0;
+  if (!keepTotal) game.totalScore = 0;
+  game.explored = new Set();
+  game.visitedTrail = [{ x: game.player.x, y: game.player.y }];
+  game.particles = [];
+  revealAround(game.player.x, game.player.y);
+  game.screen = 'play';
+  say('Find ' + game.level.keys.length + ' charge keys. Reach the beacon.');
+}
+
+// Apply a deterministic mid-run preset for screenshots.
+function applyPreset(state) {
+  const sector = state === 'level3' ? 2 : 0;
+  startSector(sector, false);
+  const route = winningRoute(game.level);
+  const fraction = state === 'win' ? 1 : state === 'near-exit' ? 0.93 : state === 'level3' ? 0.5 : 0.46;
+  const upto = Math.max(1, Math.floor(route.length * fraction));
+  for (let i = 0; i < upto; i++) enterCell(route[i].x, route[i].y, true);
+  game.player.px = game.player.x; game.player.py = game.player.y;
+  game.elapsed = Math.round(game.level.cfg.par * fraction * 0.82);
+  game.frozen = true;
+  if (state === 'win') finishSector(true);
+  else game.screen = 'play';
+}
+
+function sealedGateCells() {
+  return new Set(game.level.gates.filter(g => !g.open).map(g => cellKey(g.x, g.y)));
+}
+
+function enterCell(x, y, silent) {
+  const level = game.level;
+  game.player.facing = x > game.player.x ? 1 : x < game.player.x ? -1 : game.player.facing;
+  game.player.x = x; game.player.y = y;
+  game.steps++;
+  game.visitedTrail.push({ x, y });
+  if (game.visitedTrail.length > 220) game.visitedTrail.shift();
+  revealAround(x, y);
+  for (const key of level.keys) {
+    if (!key.taken && key.x === x && key.y === y) {
+      key.taken = true; game.keysHeld++; game.score += 150;
+      if (!silent) burst(x, y, '#ffd34d', 14);
+      if (!silent) { say('Charge key secured — ' + game.keysHeld + ' held.'); blip(880, 0.09); }
+    }
+  }
+  for (const shard of level.shards) {
+    if (!shard.taken && shard.x === x && shard.y === y) {
+      shard.taken = true; game.shardsGot++; game.score += 60;
+      if (!silent) burst(x, y, '#54e0ff', 10);
+      if (!silent) blip(1320, 0.06);
+    }
+  }
+  for (const gate of level.gates) {
+    if (!gate.open && gate.x === x && gate.y === y) {
+      gate.open = true; game.score += 100;
+      if (silent && game.keysHeld > 0) game.keysHeld--;
+      if (!silent) burst(x, y, '#ff5fa2', 18);
+      if (!silent) { say('Gate open. The beacon is closer.'); blip(520, 0.14); }
+    }
+  }
+  if (x === level.exit.x && y === level.exit.y && game.screen === 'play' && !silent) finishSector(false);
+}
+
+function tryStep(dx, dy) {
+  if (game.screen !== 'play') return false;
+  game.frozen = false;
+  const level = game.level;
+  const cell = level.maze.at(game.player.x, game.player.y);
+  const dir = DIRS.find(d => d.dx === dx && d.dy === dy);
+  const nx = game.player.x + dx, ny = game.player.y + dy;
+  if (cell.walls[dir.wall]) { blip(160, 0.05); return false; }
+  const gate = level.gates.find(g => !g.open && g.x === nx && g.y === ny);
+  if (gate) {
+    if (game.keysHeld <= 0) { say('Sealed gate — bring a charge key.'); blip(220, 0.1); return false; }
+    game.keysHeld--;
+  }
+  game.walkQueue = [];
+  enterCell(nx, ny, false);
+  blip(440 + (game.steps % 5) * 30, 0.03);
+  return true;
+}
+
+function walkTo(x, y) {
+  if (game.screen !== 'play') return;
+  game.frozen = false;
+  const blocked = sealedGateCells();
+  // A gate cell itself is a legal target when a key is held.
+  const path = findPath(game.level.maze, game.player, { x, y }, blocked);
+  if (!path || path.length < 2) return;
+  const crossesGate = path.some(p => blocked.has(cellKey(p.x, p.y)));
+  if (crossesGate && game.keysHeld <= 0) { say('Sealed gate — bring a charge key.'); return; }
+  game.walkQueue = path.slice(1);
+}
+
+function finishSector(fromPreset) {
+  const cfg = game.level.cfg;
+  const timeBonus = Math.max(0, Math.round((cfg.par - game.elapsed) * 8));
+  game.score += 500 + timeBonus;
+  game.totalScore += game.score;
+  game.screen = 'win';
+  game.walkQueue = [];
+  burst(game.level.exit.x, game.level.exit.y, '#7dffb0', 42);
+  if (!fromPreset) { say('Beacon relit in ' + formatTime(game.elapsed) + '.'); chord(); }
+}
+
+function burst(cellX, cellY, colour, count) {
+  for (let i = 0; i < count; i++) {
+    const angle = (i / count) * Math.PI * 2;
+    game.particles.push({
+      x: cellX + 0.5, y: cellY + 0.5,
+      vx: Math.cos(angle) * (0.6 + (i % 5) * 0.22),
+      vy: Math.sin(angle) * (0.6 + (i % 3) * 0.3) - 0.4,
+      life: 0.9, colour,
+    });
+  }
+}
+
+// ---------- sound: tiny WebAudio bleeps, silent until first input ----------
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audioCtx = null; } }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+}
+function blip(freq, seconds) {
+  if (game.muted || !audioCtx) return;
+  const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+  osc.type = 'triangle'; osc.frequency.value = freq;
+  gain.gain.setValueAtTime(0.06, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + seconds);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(); osc.stop(audioCtx.currentTime + seconds);
+}
+function chord() { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => blip(f, 0.22), i * 90)); }
+
+const formatTime = seconds => Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+
+// ---------- layout ----------
+function computeLayout(w, h) {
+  const level = game.level, cfg = level.cfg;
+  const narrow = w < 720;
+  const headerH = narrow ? 86 : 78;
+  let mazeBox, panel;
+  if (narrow) {
+    const size = Math.min(w - 16, h - headerH - 190);
+    const cell = Math.max(10, Math.floor(Math.min(size / cfg.cols, size / cfg.rows)));
+    mazeBox = { x: (w - cell * cfg.cols) / 2, y: headerH + 8, cell, w: cell * cfg.cols, h: cell * cfg.rows };
+    panel = { x: 8, y: mazeBox.y + mazeBox.h + 10, w: w - 16, h: h - (mazeBox.y + mazeBox.h + 18) };
+  } else {
+    const panelW = Math.min(330, Math.max(270, w * 0.26));
+    const availW = w - panelW - 36, availH = h - headerH - 28;
+    const cell = Math.max(12, Math.floor(Math.min(availW / cfg.cols, availH / cfg.rows)));
+    mazeBox = { x: 18, y: headerH + 14 + (availH - cell * cfg.rows) / 2, cell, w: cell * cfg.cols, h: cell * cfg.rows };
+    panel = { x: w - panelW - 18, y: headerH + 14, w: panelW, h: availH };
+  }
+  return { w, h, narrow, headerH, mazeBox, panel };
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function panelBox(x, y, w, h, fill) {
+  roundRect(x, y, w, h, 14);
+  ctx.fillStyle = fill || 'rgba(13,20,40,0.92)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(120,170,255,0.35)'; ctx.lineWidth = 1.5; ctx.stroke();
+}
+function drawButton(id, x, y, w, h, label, primary) {
+  roundRect(x, y, w, h, 10);
+  ctx.fillStyle = primary ? '#ffb52e' : 'rgba(38,54,96,0.95)'; ctx.fill();
+  ctx.strokeStyle = primary ? '#ffe1a0' : 'rgba(140,180,255,0.5)'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = primary ? '#2a1a00' : '#eaf2ff';
+  ctx.font = '700 17px system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, x + w / 2, y + h / 2 + 1);
+  game.buttons.push({ id, x, y, w, h });
+}
+
+// ---------- drawing ----------
+function draw(now) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const L = computeLayout(w, h);
+  game.layout = L;
+  game.buttons = [];
+  const level = game.level, cfg = level.cfg;
+
+  const bg = ctx.createLinearGradient(0, 0, 0, h);
+  bg.addColorStop(0, '#0a1128'); bg.addColorStop(0.55, '#0d1730'); bg.addColorStop(1, '#13102b');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
+  // distant dead-grid dots
+  ctx.fillStyle = 'rgba(110,160,255,0.16)';
+  for (let gx = 24; gx < w; gx += 46) for (let gy = 20; gy < h; gy += 46) ctx.fillRect(gx, gy, 2, 2);
+  const glow = ctx.createRadialGradient(w * 0.36, h * 0.45, 40, w * 0.36, h * 0.45, w * 0.55);
+  glow.addColorStop(0, 'rgba(64,120,255,0.20)'); glow.addColorStop(1, 'rgba(64,120,255,0)');
+  ctx.fillStyle = glow; ctx.fillRect(0, 0, w, h);
+
+  drawHeader(L, now);
+  drawMaze(L, now);
+  drawPanel(L, now);
+  if (game.screen === 'title') drawTitle(L, now);
+  if (game.screen === 'paused') drawOverlay(L, 'PAUSED', 'Press P or tap RESUME to keep running.', [['resume', 'RESUME', true], ['restart', 'RESTART', false]]);
+  if (game.screen === 'win') drawWin(L, now);
+}
+
+function drawHeader(L, now) {
+  const cfg = game.level.cfg;
+  panelBox(12, 10, L.w - 24, L.headerH - 16, 'rgba(10,16,34,0.94)');
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffd34d';
+  ctx.font = '900 ' + (L.narrow ? 19 : 34) + 'px system-ui, sans-serif';
+  ctx.fillText('AFTERGRID RELAY', 26, L.narrow ? 34 : 36);
+  ctx.fillStyle = '#9fc2ff';
+  ctx.font = '700 ' + (L.narrow ? 11.5 : 15) + 'px system-ui, sans-serif';
+  ctx.fillText(L.narrow ? cfg.name.split('·')[0].trim() + ' · seed ' + seedText : cfg.name + '   ·   seed ' + seedText, 27, L.narrow ? 60 : 60);
+
+  const stats = [
+    ['TIME', formatTime(game.elapsed), game.elapsed > cfg.par ? '#ff8a8a' : '#ffffff'],
+    ['PAR', formatTime(cfg.par), '#9fc2ff'],
+    ['STEPS', String(game.steps), '#ffffff'],
+    ['KEYS', '' + game.keysHeld + ' / ' + game.level.keys.length, '#ffd34d'],
+    ['SHARDS', '◆ ' + game.shardsGot + ' / ' + game.level.shards.length, '#54e0ff'],
+    ['SCORE', String(game.score), '#7dffb0'],
+  ];
+  const shown = L.narrow ? stats.filter(s => ['TIME', 'KEYS', 'SCORE'].includes(s[0])) : stats;
+  let sx = L.w - 30;
+  ctx.textAlign = 'right';
+  for (let i = shown.length - 1; i >= 0; i--) {
+    const [label, value, colour] = shown[i];
+    ctx.font = '900 ' + (L.narrow ? 18 : 30) + 'px system-ui, sans-serif';
+    const vw = Math.max(ctx.measureText(value).width, L.narrow ? 40 : 62);
+    ctx.fillStyle = colour;
+    ctx.fillText(value, sx, L.narrow ? 34 : 36);
+    ctx.fillStyle = '#8fb0e8';
+    ctx.font = '700 11px system-ui, sans-serif';
+    ctx.fillText(label, sx, L.narrow ? 60 : 60);
+    sx -= vw + (L.narrow ? 14 : 26);
+  }
+}
+
+function drawMaze(L, now) {
+  const { mazeBox } = L, level = game.level, maze = level.maze;
+  const cell = mazeBox.cell;
+  const px = x => mazeBox.x + x * cell, py = y => mazeBox.y + y * cell;
+  panelBox(mazeBox.x - 10, mazeBox.y - 10, mazeBox.w + 20, mazeBox.h + 20, 'rgba(8,12,26,0.96)');
+
+  // floors: explored glows, unexplored stays in the dark
+  for (const c of maze.cells) {
+    const seen = game.explored.has(cellKey(c.x, c.y));
+    ctx.fillStyle = seen
+      ? ((c.x + c.y) % 2 ? '#1d2c52' : '#22345e')
+      : ((c.x + c.y) % 2 ? '#101830' : '#121b36');
+    ctx.fillRect(px(c.x), py(c.y), cell, cell);
+  }
+  // courier's light trail
+  ctx.fillStyle = 'rgba(255,190,70,0.30)';
+  for (const t of game.visitedTrail.slice(-90)) {
+    ctx.beginPath(); ctx.arc(px(t.x) + cell / 2, py(t.y) + cell / 2, Math.max(2, cell * 0.10), 0, Math.PI * 2); ctx.fill();
+  }
+  // exit beacon: always visible, worth finding
+  const ex = px(level.exit.x) + cell / 2, ey = py(level.exit.y) + cell / 2;
+  const pulse = game.frozen ? 0.5 : (Math.sin(now / 280) + 1) / 2;
+  const beacon = ctx.createRadialGradient(ex, ey, 2, ex, ey, cell * (1.5 + pulse));
+  beacon.addColorStop(0, 'rgba(125,255,176,0.85)'); beacon.addColorStop(1, 'rgba(125,255,176,0)');
+  ctx.fillStyle = beacon;
+  ctx.beginPath(); ctx.arc(ex, ey, cell * (1.5 + pulse), 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = Math.max(2.5, cell * 0.10);
+  ctx.beginPath(); ctx.arc(ex, ey, cell * 0.34, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#eafff1';
+  ctx.beginPath(); ctx.arc(ex, ey, cell * 0.15, 0, Math.PI * 2); ctx.fill();
+  // (the EXIT label pill is drawn after the walls, below, so no wall crosses it)
+
+  // shards, keys, gates
+  for (const s of level.shards) {
+    if (s.taken || !game.explored.has(cellKey(s.x, s.y))) continue;
+    const cx = px(s.x) + cell / 2, cy = py(s.y) + cell / 2, r = cell * 0.27;
+    ctx.fillStyle = '#54e0ff';
+    ctx.beginPath(); ctx.moveTo(cx, cy - r); ctx.lineTo(cx + r * 0.7, cy); ctx.lineTo(cx, cy + r); ctx.lineTo(cx - r * 0.7, cy); ctx.closePath(); ctx.fill();
+  }
+  for (const k of level.keys) {
+    if (k.taken) continue;
+    const cx = px(k.x) + cell / 2, cy = py(k.y) + cell / 2;
+    ctx.fillStyle = 'rgba(255,211,77,0.22)';
+    ctx.beginPath(); ctx.arc(cx, cy, cell * 0.42, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = Math.max(2.5, cell * 0.11);
+    ctx.beginPath(); ctx.arc(cx - cell * 0.10, cy - cell * 0.08, cell * 0.17, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + cell * 0.02, cy + cell * 0.03); ctx.lineTo(cx + cell * 0.30, cy + cell * 0.30);
+    ctx.moveTo(cx + cell * 0.18, cy + cell * 0.18); ctx.lineTo(cx + cell * 0.30, cy + cell * 0.10); ctx.stroke();
+  }
+  for (const g of level.gates) {
+    const gx = px(g.x), gy = py(g.y);
+    if (g.open) {
+      ctx.strokeStyle = 'rgba(255,95,162,0.45)'; ctx.lineWidth = 2;
+      ctx.strokeRect(gx + 3, gy + 3, cell - 6, cell - 6);
+      continue;
+    }
+    ctx.fillStyle = 'rgba(255,95,162,0.20)'; ctx.fillRect(gx, gy, cell, cell);
+    ctx.strokeStyle = '#ff5fa2'; ctx.lineWidth = Math.max(3, cell * 0.13); ctx.lineCap = 'round';
+    for (let i = 1; i <= 3; i++) {
+      ctx.beginPath(); ctx.moveTo(gx + cell * i / 4, gy + cell * 0.12); ctx.lineTo(gx + cell * i / 4, gy + cell * 0.88); ctx.stroke();
+    }
+    ctx.fillStyle = '#ffd7e8'; ctx.font = '900 ' + Math.max(11, cell * 0.44) + 'px system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.beginPath(); ctx.arc(gx + cell / 2, gy + cell / 2, cell * 0.13, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // walls with depth: shadow pass, body, top light
+  const wallW = Math.max(4, cell * 0.20);
+  const segments = [];
+  for (const c of maze.cells) {
+    if (c.walls[0]) segments.push([px(c.x), py(c.y), px(c.x) + cell, py(c.y)]);
+    if (c.walls[3]) segments.push([px(c.x), py(c.y), px(c.x), py(c.y) + cell]);
+    if (c.y === maze.rows - 1 && c.walls[2]) segments.push([px(c.x), py(c.y) + cell, px(c.x) + cell, py(c.y) + cell]);
+    if (c.x === maze.cols - 1 && c.walls[1]) segments.push([px(c.x) + cell, py(c.y), px(c.x) + cell, py(c.y) + cell]);
+  }
+  ctx.lineCap = 'round';
+  for (const [style, width, dy] of [['rgba(0,0,0,0.45)', wallW + 3, 3], ['#3d5a9e', wallW, 0], ['#7fa8e8', Math.max(1.6, wallW * 0.34), -wallW * 0.24]]) {
+    ctx.strokeStyle = style; ctx.lineWidth = width;
+    ctx.beginPath();
+    for (const [x1, y1, x2, y2] of segments) { ctx.moveTo(x1, y1 + dy); ctx.lineTo(x2, y2 + dy); }
+    ctx.stroke();
+  }
+
+  // EXIT label pill, on top of the walls
+  ctx.font = '900 ' + Math.max(12, cell * 0.44) + 'px system-ui, sans-serif';
+  const exitLabelW = ctx.measureText('EXIT').width + 16;
+  roundRect(ex - cell * 0.55 - exitLabelW, ey - cell * 0.30, exitLabelW, cell * 0.60, cell * 0.30);
+  ctx.fillStyle = 'rgba(6,40,24,0.94)'; ctx.fill();
+  ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.fillStyle = '#a9ffc9';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('EXIT', ex - cell * 0.55 - exitLabelW / 2, ey + 1);
+
+  // sentries
+  for (const s of level.sentries) {
+    if (!game.explored.has(cellKey(s.x, s.y))) continue;
+    const cx = px(s.px) + cell / 2, cy = py(s.py) + cell / 2, r = cell * 0.30;
+    ctx.fillStyle = 'rgba(255,80,80,0.20)';
+    ctx.beginPath(); ctx.arc(cx, cy, cell * 0.48, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ff5050';
+    ctx.beginPath(); ctx.moveTo(cx, cy - r); ctx.lineTo(cx + r, cy + r * 0.8); ctx.lineTo(cx - r, cy + r * 0.8); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(cx, cy + r * 0.1, r * 0.28, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#400'; ctx.beginPath(); ctx.arc(cx, cy + r * 0.1, r * 0.14, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Pip the courier
+  const cx = px(game.player.px) + cell / 2, cy = py(game.player.py) + cell / 2;
+  const bob = game.frozen ? 0 : Math.sin(now / 160) * cell * 0.04;
+  ctx.fillStyle = 'rgba(255,181,46,0.28)';
+  ctx.beginPath(); ctx.arc(cx, cy, cell * 0.52, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.beginPath(); ctx.ellipse(cx, cy + cell * 0.34, cell * 0.30, cell * 0.12, 0, 0, Math.PI * 2); ctx.fill();
+  const body = ctx.createLinearGradient(cx, cy - cell * 0.4, cx, cy + cell * 0.4);
+  body.addColorStop(0, '#ffe08a'); body.addColorStop(1, '#ff9d2e');
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.arc(cx, cy + bob, cell * 0.34, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#7a4a00'; ctx.lineWidth = 2; ctx.stroke();
+  // antenna + signal dot
+  ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = Math.max(2, cell * 0.07);
+  ctx.beginPath(); ctx.moveTo(cx, cy + bob - cell * 0.32); ctx.lineTo(cx, cy + bob - cell * 0.52); ctx.stroke();
+  ctx.fillStyle = '#54e0ff';
+  ctx.beginPath(); ctx.arc(cx, cy + bob - cell * 0.56, Math.max(2.5, cell * 0.09), 0, Math.PI * 2); ctx.fill();
+  // eyes look toward travel
+  const look = game.player.facing * cell * 0.07;
+  ctx.fillStyle = '#1b2440';
+  for (const off of [-0.13, 0.13]) {
+    ctx.beginPath(); ctx.arc(cx + off * cell + look, cy + bob - cell * 0.05, Math.max(2, cell * 0.065), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.strokeStyle = '#1b2440'; ctx.lineWidth = Math.max(1.6, cell * 0.05);
+  ctx.beginPath(); ctx.arc(cx + look, cy + bob + cell * 0.08, cell * 0.13, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+
+  // particles
+  for (const p of game.particles) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.colour;
+    ctx.beginPath(); ctx.arc(px(p.x - 0.5) + cell / 2, py(p.y - 0.5) + cell / 2, Math.max(2, cell * 0.08), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPanel(L, now) {
+  const { panel } = L, level = game.level, maze = level.maze;
+  panelBox(panel.x, panel.y, panel.w, panel.h, 'rgba(10,16,34,0.94)');
+  const pad = 18;
+  let y = panel.y + pad;
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#eaf2ff'; ctx.font = '900 19px system-ui, sans-serif';
+  ctx.fillText('RELAY MAP', panel.x + pad, y + 8); y += 30;
+  ctx.fillStyle = '#9fc2ff'; ctx.font = '600 13.5px system-ui, sans-serif';
+  ctx.fillText('Fills in as Pip explores. Beacon always pings.', panel.x + pad, y + 4); y += 22;
+
+  // minimap
+  const mapW = panel.w - pad * 2;
+  const mapCell = Math.min(mapW / maze.cols, (L.narrow ? 92 : 188) / maze.rows);
+  const mw = mapCell * maze.cols, mh = mapCell * maze.rows;
+  const mx = panel.x + (panel.w - mw) / 2, my = y;
+  roundRect(mx - 6, my - 6, mw + 12, mh + 12, 10);
+  ctx.fillStyle = '#0a1024'; ctx.fill();
+  ctx.strokeStyle = 'rgba(120,170,255,0.4)'; ctx.lineWidth = 1.5; ctx.stroke();
+  for (const c of maze.cells) {
+    const seen = game.explored.has(cellKey(c.x, c.y));
+    ctx.fillStyle = seen ? '#35579e' : '#16203e';
+    ctx.fillRect(mx + c.x * mapCell + 0.5, my + c.y * mapCell + 0.5, mapCell - 1, mapCell - 1);
+  }
+  const dot = (x, yy, colour, r) => {
+    ctx.fillStyle = colour;
+    ctx.beginPath(); ctx.arc(mx + (x + 0.5) * mapCell, my + (yy + 0.5) * mapCell, r, 0, Math.PI * 2); ctx.fill();
+  };
+  for (const k of level.keys) if (!k.taken) dot(k.x, k.y, '#ffd34d', Math.max(3, mapCell * 0.34));
+  for (const g of level.gates) if (!g.open) dot(g.x, g.y, '#ff5fa2', Math.max(3, mapCell * 0.34));
+  dot(level.exit.x, level.exit.y, '#7dffb0', Math.max(4, mapCell * 0.44));
+  dot(game.player.x, game.player.y, '#ffffff', Math.max(3.5, mapCell * 0.38));
+  dot(game.player.x, game.player.y, '#ffb52e', Math.max(2.5, mapCell * 0.26));
+  y = my + mh + 26;
+
+  // relay charge = explored share
+  const charge = Math.round(100 * game.explored.size / (maze.cols * maze.rows));
+  ctx.fillStyle = '#eaf2ff'; ctx.font = '800 15px system-ui, sans-serif';
+  ctx.fillText('RELAY CHARGE  ' + charge + '%', panel.x + pad, y); y += 16;
+  roundRect(panel.x + pad, y, mapW, 14, 7);
+  ctx.fillStyle = '#1a2748'; ctx.fill();
+  if (charge > 0) {
+    roundRect(panel.x + pad, y, Math.max(14, mapW * charge / 100), 14, 7);
+    const grad = ctx.createLinearGradient(panel.x + pad, 0, panel.x + pad + mapW, 0);
+    grad.addColorStop(0, '#54e0ff'); grad.addColorStop(1, '#7dffb0');
+    ctx.fillStyle = grad; ctx.fill();
+  }
+  y += 34;
+
+  if (!L.narrow) {
+    const keysLeft = level.keys.filter(k => !k.taken).length;
+    const gatesLeft = level.gates.filter(g => !g.open).length;
+    ctx.font = '700 16.5px system-ui, sans-serif';
+    const lines = [
+      ['●', '#ffd34d', game.keysHeld + ' key held · ' + keysLeft + ' still in the dark'],
+      ['▦', '#ff5fa2', gatesLeft + ' sealed gate' + (gatesLeft === 1 ? '' : 's') + ' on the route'],
+      ['◆', '#54e0ff', 'Shards are worth the detour (+60)'],
+      ['▲', '#ff5050', 'Sentries: contact costs 8 seconds'],
+    ];
+    for (const [icon, colour, text] of lines) {
+      ctx.fillStyle = colour; ctx.fillText(icon, panel.x + pad, y);
+      ctx.fillStyle = '#d7e5ff'; ctx.fillText(text, panel.x + pad + 30, y);
+      y += 27;
+    }
+    y += 6;
+    ctx.fillStyle = '#8fb0e8'; ctx.font = '600 14.5px system-ui, sans-serif';
+    ctx.fillText('WASD / arrows — move · Click a cell — walk', panel.x + pad, y); y += 23;
+    ctx.fillText('P pause · R restart · M mute · 1–3 sector', panel.x + pad, y); y += 34;
+  }
+
+  // message toast
+  if (game.message && (game.frozen || now < game.messageUntil)) {
+    roundRect(panel.x + pad, y, mapW, 40, 10);
+    ctx.fillStyle = 'rgba(255,181,46,0.16)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,211,77,0.6)'; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.fillStyle = '#ffe6ae'; ctx.font = '700 15px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(game.message, panel.x + panel.w / 2, y + 21);
+    ctx.textAlign = 'left';
+    y += 52;
+  }
+
+  const bw = (mapW - 12) / 2;
+  const by = panel.y + panel.h - 58;
+  drawButton('pause', panel.x + pad, by, bw, 42, game.screen === 'paused' ? 'RESUME' : 'PAUSE', false);
+  drawButton('restart', panel.x + pad + bw + 12, by, bw, 42, 'RESTART', false);
+}
+
+function drawOverlay(L, title, subtitle, buttons) {
+  ctx.fillStyle = 'rgba(4,8,20,0.72)';
+  ctx.fillRect(0, 0, L.w, L.h);
+  const bw = Math.min(520, L.w - 40), bh = 250;
+  const bx = (L.w - bw) / 2, by = (L.h - bh) / 2;
+  panelBox(bx, by, bw, bh, 'rgba(12,19,42,0.98)');
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffd34d'; ctx.font = '900 44px system-ui, sans-serif';
+  ctx.fillText(title, L.w / 2, by + 62);
+  ctx.fillStyle = '#d7e5ff'; ctx.font = '600 17px system-ui, sans-serif';
+  ctx.fillText(subtitle, L.w / 2, by + 108);
+  const btnW = 170;
+  const totalW = buttons.length * btnW + (buttons.length - 1) * 16;
+  buttons.forEach(([id, label, primary], i) => {
+    drawButton(id, L.w / 2 - totalW / 2 + i * (btnW + 16), by + bh - 76, btnW, 48, label, primary);
+  });
+}
+
+function drawTitle(L, now) {
+  ctx.fillStyle = 'rgba(4,8,20,0.62)';
+  ctx.fillRect(0, 0, L.w, L.h);
+  const bw = Math.min(600, L.w - 32), bh = L.narrow ? 400 : 360;
+  const bx = (L.w - bw) / 2, by = (L.h - bh) / 2;
+  panelBox(bx, by, bw, bh, 'rgba(12,19,42,0.97)');
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffd34d'; ctx.font = '900 ' + (L.narrow ? 36 : 52) + 'px system-ui, sans-serif';
+  ctx.fillText('AFTERGRID RELAY', L.w / 2, by + 58);
+  ctx.fillStyle = '#d7e5ff'; ctx.font = '600 17.5px system-ui, sans-serif';
+  ctx.fillText('The grid died at midnight. You are Pip, the last courier.', L.w / 2, by + 104);
+  ctx.fillText('Grab the charge keys, open the gates, relight the beacon.', L.w / 2, by + 130);
+  ctx.fillStyle = '#9fc2ff'; ctx.font = '600 15px system-ui, sans-serif';
+  ctx.fillText('WASD / arrows or click a cell · P pause · R restart', L.w / 2, by + 162);
+  drawButton('play', L.w / 2 - 110, by + 188, 220, 54, '▶  START RUN', true);
+  ctx.fillStyle = '#8fb0e8'; ctx.font = '800 13px system-ui, sans-serif';
+  ctx.fillText('OR JUMP TO A SECTOR', L.w / 2, by + 268);
+  SECTORS.forEach((s, i) => {
+    drawButton('sector' + i, L.w / 2 - 252 + i * 172, by + 288, 160, 44, (i + 1) + ' · ' + s.cols + '×' + s.rows, false);
+  });
+}
+
+function drawWin(L, now) {
+  const cfg = game.level.cfg;
+  const last = game.sector >= SECTORS.length - 1;
+  ctx.fillStyle = 'rgba(4,14,10,0.55)';
+  ctx.fillRect(0, 0, L.w, L.h);
+  const bw = Math.min(560, L.w - 32), bh = 340;
+  const bx = (L.w - bw) / 2, by = (L.h - bh) / 2;
+  panelBox(bx, by, bw, bh, 'rgba(10,26,22,0.97)');
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#7dffb0'; ctx.font = '900 42px system-ui, sans-serif';
+  ctx.fillText('★ BEACON RELIT ★', L.w / 2, by + 52);
+  ctx.fillStyle = '#eafff1'; ctx.font = '700 18px system-ui, sans-serif';
+  ctx.fillText(cfg.name + ' clear — the relay lives again.', L.w / 2, by + 92);
+  const rows = [
+    ['TIME', formatTime(game.elapsed) + '  (par ' + formatTime(cfg.par) + ')'],
+    ['STEPS', String(game.steps)],
+    ['SHARDS', game.shardsGot + ' / ' + game.level.shards.length],
+    ['SECTOR SCORE', String(game.score)],
+    ['TOTAL SCORE', String(game.totalScore)],
+  ];
+  ctx.font = '800 19px system-ui, sans-serif';
+  rows.forEach(([label, value], i) => {
+    const ry = by + 132 + i * 30;
+    ctx.textAlign = 'right'; ctx.fillStyle = '#8fb0e8'; ctx.fillText(label, L.w / 2 - 18, ry);
+    ctx.textAlign = 'left'; ctx.fillStyle = '#ffffff'; ctx.fillText(value, L.w / 2 + 18, ry);
+  });
+  ctx.textAlign = 'center';
+  if (last) drawButton('again', L.w / 2 - 190, by + bh - 64, 180, 48, 'RUN IT AGAIN', true);
+  else drawButton('next', L.w / 2 - 190, by + bh - 64, 180, 48, 'NEXT SECTOR ▶', true);
+  drawButton('restart', L.w / 2 + 10, by + bh - 64, 180, 48, 'REPLAY', false);
+}
+
+// ---------- update ----------
+function update(now) {
+  const dt = Math.min(0.05, (now - game.lastTick) / 1000);
+  game.lastTick = now;
+  if (game.screen === 'play' && !game.frozen) {
+    game.elapsed += dt;
+    // queued click-to-walk steps, one cell at a time
+    if (game.walkQueue.length && Math.abs(game.player.px - game.player.x) < 0.05 && Math.abs(game.player.py - game.player.y) < 0.05) {
+      const next = game.walkQueue[0];
+      const dx = next.x - game.player.x, dy = next.y - game.player.y;
+      if (Math.abs(dx) + Math.abs(dy) === 1) {
+        const queue = game.walkQueue.slice(1);
+        if (tryStep(dx, dy)) game.walkQueue = queue;
+      } else game.walkQueue = [];
+    }
+    // sentries patrol; contact costs time and knocks Pip back a cell
+    game.sentryClock += dt;
+    if (game.sentryClock > 0.42) {
+      game.sentryClock = 0;
+      for (const s of game.level.sentries) {
+        if (s.route.length < 2) continue;
+        s.index += s.dir;
+        if (s.index >= s.route.length - 1 || s.index <= 0) s.dir *= -1;
+        s.index = Math.max(0, Math.min(s.route.length - 1, s.index));
+        s.x = s.route[s.index].x; s.y = s.route[s.index].y;
+        if (s.x === game.player.x && s.y === game.player.y) {
+          game.hits++; game.elapsed += 8; game.score = Math.max(0, game.score - 40);
+          game.walkQueue = [];
+          burst(game.player.x, game.player.y, '#ff5050', 16);
+          say('Sentry hit — +8 seconds. Keep moving.');
+          blip(196, 0.18);
+        }
+      }
+    }
+  }
+  // smooth courier + sentry motion between cells
+  const speed = 7.5 * dt;
+  const glide = (obj) => {
+    obj.px += Math.max(-speed, Math.min(speed, obj.x - obj.px));
+    obj.py += Math.max(-speed, Math.min(speed, obj.y - obj.py));
+  };
+  glide(game.player);
+  for (const s of game.level.sentries) glide(s);
+  for (const p of game.particles) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 1.6 * dt; p.life -= dt * 1.1;
+  }
+  game.particles = game.particles.filter(p => p.life > 0);
+}
+
+function frame(now) {
+  update(now);
+  draw(now);
+  requestAnimationFrame(frame);
+}
+
+// ---------- input ----------
+function pressButton(id) {
+  ensureAudio();
+  if (id === 'play') startSector(0, false);
+  else if (id.startsWith('sector')) startSector(Number(id.slice(6)), false);
+  else if (id === 'pause') { if (game.screen === 'play') game.screen = 'paused'; else if (game.screen === 'paused') game.screen = 'play'; }
+  else if (id === 'resume') game.screen = 'play';
+  else if (id === 'restart') startSector(game.sector, false);
+  else if (id === 'next') startSector(game.sector + 1, true);
+  else if (id === 'again') startSector(0, false);
+  game.frozen = false;
+}
+
+canvas.addEventListener('pointerdown', event => {
+  ensureAudio();
+  const rect = canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left, y = event.clientY - rect.top;
+  const hit = [...game.buttons].reverse().find(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
+  if (hit) { pressButton(hit.id); return; }
+  if (game.screen !== 'play' || !game.layout) return;
+  const { mazeBox } = game.layout;
+  const cellX = Math.floor((x - mazeBox.x) / mazeBox.cell);
+  const cellY = Math.floor((y - mazeBox.y) / mazeBox.cell);
+  if (cellX >= 0 && cellY >= 0 && cellX < game.level.maze.cols && cellY < game.level.maze.rows) walkTo(cellX, cellY);
+});
+
+window.addEventListener('keydown', event => {
+  const key = event.key.toLowerCase();
+  const moves = {
+    arrowup: [0, -1], w: [0, -1], arrowdown: [0, 1], s: [0, 1],
+    arrowleft: [-1, 0], a: [-1, 0], arrowright: [1, 0], d: [1, 0],
+  };
+  if (moves[key]) {
+    event.preventDefault(); ensureAudio();
+    if (game.screen === 'title') startSector(0, false);
+    else tryStep(moves[key][0], moves[key][1]);
+  } else if (key === 'p' || key === 'escape') {
+    if (game.screen === 'play') game.screen = 'paused';
+    else if (game.screen === 'paused') game.screen = 'play';
+  } else if (key === 'r') { ensureAudio(); startSector(game.sector, false); game.frozen = false; }
+  else if (key === 'm') { game.muted = !game.muted; say(game.muted ? 'Sound off.' : 'Sound on.'); }
+  else if (key === 'enter' || key === ' ') {
+    event.preventDefault(); ensureAudio();
+    if (game.screen === 'title') startSector(0, false);
+    else if (game.screen === 'win') pressButton(game.sector >= SECTORS.length - 1 ? 'again' : 'next');
+  } else if (['1', '2', '3'].includes(key)) { ensureAudio(); startSector(Number(key) - 1, false); game.frozen = false; }
+});
+
+// ---------- sizing + boot ----------
+function resizeCanvas() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(canvas.clientWidth * dpr);
+  canvas.height = Math.round(canvas.clientHeight * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resizeCanvas);
+
+startSector(0, false);
+if (presetState) applyPreset(presetState);
+else game.screen = 'title';
+resizeCanvas();
+requestAnimationFrame(frame);
+
+// Small handle for automated checks (not used by the game itself).
+window.AftergridRelay = {
+  game, SECTORS, buildSector, winningRoute, findPath, startSector, tryStep, walkTo,
+  snapshot() {
+    return {
+      screen: game.screen, sector: game.sector, seed: seedText,
+      player: { x: game.player.x, y: game.player.y },
+      exit: game.level.exit, steps: game.steps, keysHeld: game.keysHeld,
+      keysTaken: game.level.keys.filter(k => k.taken).length,
+      gatesOpen: game.level.gates.filter(g => g.open).length,
+      shardsGot: game.shardsGot, score: game.score, elapsed: Math.round(game.elapsed),
+      explored: game.explored.size, cells: game.level.maze.cols * game.level.maze.rows,
+      routeLength: winningRoute(game.level).length,
+    };
+  },
+};
+</script>
+</body>
+</html>
