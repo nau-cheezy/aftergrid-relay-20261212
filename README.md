@@ -1,5 +1,9 @@
 # Aftergrid Relay
 
+[![make.fun](https://make.fun/badge/best-maze-game-20261212-1200.svg)](https://make.fun/bounty/best-maze-game-20261212-1200)
+[![rank](https://make.fun/badge/best-maze-game-20261212-1200/nau-cheezy/aftergrid-relay-20261212/rank.svg)](https://make.fun/bounty/best-maze-game-20261212-1200/leaderboard)
+[![reward](https://make.fun/badge/best-maze-game-20261212-1200/nau-cheezy/aftergrid-relay-20261212/reward.svg)](https://make.fun/bounty/best-maze-game-20261212-1200)
+
 The city grid died at midnight. You are Pip, the last relay courier: run the
 dark service maze, grab the charge keys, open the sealed gates and relight
 the exit beacon before par time.
